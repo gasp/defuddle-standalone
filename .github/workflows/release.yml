@@ -1,0 +1,144 @@
+name: release
+
+# Acts as a cron: every 6 hours, check npm for a new upstream defuddle
+# version, and if we have no release for it yet, build + test + publish.
+# Build, test and release live in one workflow on purpose: releases created
+# with GITHUB_TOKEN do not trigger other workflows.
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "defuddle version to build (default: latest on npm)"
+        required: false
+      force:
+        description: "Rebuild and replace assets even if the release exists"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ["src/**", "scripts/build.sh", ".github/workflows/release.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+      exists: ${{ steps.v.outputs.exists }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          version="${INPUT_VERSION:-$(curl -fsSL https://registry.npmjs.org/defuddle/latest | jq -r .version)}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            # On push we only verify the build; on force we rebuild and replace.
+            if [ "$FORCE" = "true" ] || [ "${{ github.event_name }}" = "push" ]; then build=true; else build=false; fi
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            build=true
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "defuddle $version — release exists: $(gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && echo yes || echo no) — build: $build" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: sh scripts/build.sh "${{ needs.check.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  test:
+    needs: [check, build]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-24.04, bin: defuddle-linux-x64 }
+          - { os: ubuntu-24.04-arm, bin: defuddle-linux-arm64 }
+          - { os: ubuntu-24.04, bin: defuddle-linux-x64-musl, alpine: true }
+          - { os: ubuntu-24.04-arm, bin: defuddle-linux-arm64-musl, alpine: true }
+          - { os: macos-15, bin: defuddle-darwin-arm64 }
+          - { os: macos-15-intel, bin: defuddle-darwin-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Ad-hoc codesign (macOS)
+        if: runner.os == 'macOS'
+        run: codesign --force --sign - "dist/${{ matrix.bin }}" && codesign -v "dist/${{ matrix.bin }}"
+      - name: Smoke test
+        env:
+          DEFUDDLE_NO_UPDATE: "1"
+          BIN: dist/${{ matrix.bin }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          chmod +x "$BIN"
+          if [ "${{ matrix.alpine }}" = "true" ]; then
+            docker run --rm -e BIN -e VERSION -e DEFUDDLE_NO_UPDATE -v "$PWD:/w" -w /w alpine:latest \
+              sh -c 'apk add -q --no-cache libstdc++ libgcc && sh test/smoke.sh'
+          else
+            sh test/smoke.sh
+          fi
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-${{ matrix.bin }}
+          path: dist/${{ matrix.bin }}
+
+  release:
+    needs: [check, test]
+    if: github.event_name != 'push' || needs.check.outputs.exists == 'false'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble assets
+        run: |
+          mkdir -p out
+          cp artifacts/dist/defuddle-linux-* out/
+          for b in defuddle-darwin-arm64 defuddle-darwin-x64; do cp "artifacts/signed-$b/$b" out/; done
+          cp install.sh out/
+          (cd out && sha256sum defuddle-* > SHA256SUMS)
+          cat out/SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.check.outputs.version }}
+        run: |
+          tag="v$V"
+          notes="Standalone build of [defuddle $V](https://www.npmjs.com/package/defuddle/v/$V) ([upstream](https://github.com/kepano/defuddle/releases)). No node/npm required.
+
+          \`\`\`sh
+          curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | sh
+          \`\`\`"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" out/* --clobber
+          else
+            gh release create "$tag" out/* --title "defuddle $V" --notes "$notes" --latest
+          fi

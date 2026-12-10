@@ -1,0 +1,11 @@
+{
+  "name": "defuddle-standalone",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "defuddle": "0.19.13",
+    "linkedom": "^0.18.12",
+    "temml": "^0.13.3",
+    "turndown": "^7.2.0"
+  }
+}

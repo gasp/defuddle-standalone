@@ -1,0 +1,4 @@
+prompts/
+dist/
+node_modules/
+test-old/
